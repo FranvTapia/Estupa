@@ -1,0 +1,729 @@
+---
+title: "Flujo de visitantes · Estupa de la Iluminación"
+subtitle: "Reporte descriptivo a partir del formulario de inscripción"
+date: today
+date-format: "DD/MM/YYYY"
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Ver código"
+    theme: cosmo
+    fig-width: 9
+    fig-height: 4.8
+    fig-dpi: 120
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+# =====================================================================
+# 0. PAQUETES
+# =====================================================================
+paquetes <- c("readxl", "googlesheets4", "dplyr", "tidyr", "ggplot2", "lubridate",
+              "stringr", "forcats", "scales", "knitr")
+faltan <- paquetes[!vapply(paquetes, requireNamespace, logical(1), quietly = TRUE)]
+if (length(faltan) > 0) install.packages(faltan, repos = "https://cloud.r-project.org")
+invisible(lapply(paquetes, library, character.only = TRUE))
+
+# =====================================================================
+# 1. CONFIGURACIÓN (lo único que podría necesitar editarse)
+# =====================================================================
+
+# --- Fuente de datos -------------------------------------------------
+# El reporte busca los datos en este orden:
+#   (a) Google Sheet privada, vía cuenta de servicio:
+#       variables de entorno GSHEET_ID y GOOGLE_APPLICATION_CREDENTIALS
+#       (así corre en GitHub Actions).
+#   (b) Google Sheet publicada como CSV: variable de entorno GSHEET_CSV_URL.
+#   (c) Excel local en el Escritorio (respaldo para correrlo en tu PC).
+GSHEET_ID      <- Sys.getenv("GSHEET_ID")
+GSHEET_TAB     <- Sys.getenv("GSHEET_TAB")          # vacío = primera pestaña
+GSHEET_CSV_URL <- Sys.getenv("GSHEET_CSV_URL")
+CREDENCIALES   <- Sys.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+
+RUTA_EXCEL     <- NULL                    # ruta manual al Excel (opción c); NULL = buscar sola
+NOMBRE_CARPETA <- "Formulario Otzer Ling" # carpeta en el Escritorio (opción c)
+
+# --- Parámetros del análisis -----------------------------------------
+# Umbral para decir que el flujo "aumentó" o "disminuyó" (±10 %)
+UMBRAL_CAMBIO <- 0.10
+
+# Semanas a comparar en la sección de tendencia (últimas N vs N anteriores)
+N_SEMANAS_COMPARAR <- 4
+
+# Meses que se muestran en el gráfico semanal
+MESES_GRAFICO_SEMANAL <- 2
+
+# Colores
+COL_PERSONAS  <- "#257de0"
+COL_REGISTROS <- "#f47230"
+COL_SUAVE     <- "#9c9c9c"
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major.x = element_blank(),
+          plot.title.position = "plot",
+          plot.title = element_text(face = "bold"),
+          plot.caption = element_text(color = "grey40", hjust = 0),
+          legend.position = "top",
+          legend.title = element_blank())
+)
+
+meses_es <- c("Ene", "Feb", "Mar", "Abr", "May", "Jun",
+              "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
+dias_es  <- c("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
+
+etq_mes   <- function(d) paste(meses_es[month(d)], year(d))
+fmt_num   <- function(x, d = 0) formatC(round(x, d), format = "f", digits = d, big.mark = ".", decimal.mark = ",")
+fmt_pct   <- function(x, d = 0) ifelse(is.na(x), "—",
+                                       paste0(ifelse(x > 0, "+", ""), fmt_num(100 * x, d), " %"))
+fmt_fecha <- function(d) format(d, "%d/%m/%Y")
+
+# =====================================================================
+# 2. LECTURA DE DATOS
+# =====================================================================
+if (GSHEET_ID != "") {
+  # (a) Google Sheet privada
+  if (CREDENCIALES != "" && file.exists(CREDENCIALES)) {
+    gs4_auth(path = CREDENCIALES)          # cuenta de servicio (GitHub Actions)
+  } else {
+    gs4_auth(email = TRUE)                 # en tu PC: usa el token guardado tras correr gs4_auth() una vez en la consola
+  }
+  hoja  <- if (GSHEET_TAB != "") GSHEET_TAB else 1
+  crudo <- read_sheet(GSHEET_ID, sheet = hoja)
+  FUENTE <- "Google Sheets (respuestas del formulario)"
+
+} else if (GSHEET_CSV_URL != "") {
+  # (b) Google Sheet publicada como CSV
+  crudo <- utils::read.csv(GSHEET_CSV_URL, check.names = FALSE,
+                           encoding = "UTF-8", stringsAsFactors = FALSE)
+  FUENTE <- "Google Sheets (CSV publicado)"
+
+} else {
+  # (c) Excel local
+  if (is.null(RUTA_EXCEL)) {
+    base <- Sys.getenv("USERPROFILE")
+    if (base == "") base <- path.expand("~")
+    candidatas <- file.path(base,
+                            c("Desktop", "OneDrive/Desktop", "OneDrive/Escritorio", "Escritorio"),
+                            NOMBRE_CARPETA)
+    carpeta <- candidatas[dir.exists(candidatas)][1]
+    if (is.na(carpeta)) stop("No hay GSHEET_ID ni GSHEET_CSV_URL, y no encontré la carpeta '",
+                             NOMBRE_CARPETA, "' en el Escritorio.")
+    archivos <- list.files(carpeta, pattern = "\\.xlsx$", full.names = TRUE, ignore.case = TRUE)
+    archivos <- archivos[!startsWith(basename(archivos), "~$")]
+    preferidos <- archivos[grepl("inscripci", basename(archivos), ignore.case = TRUE)]
+    if (length(preferidos) > 0) archivos <- preferidos
+    if (length(archivos) == 0) stop("No hay archivos .xlsx en: ", carpeta)
+    RUTA_EXCEL <- archivos[which.max(file.mtime(archivos))]
+  }
+  crudo  <- read_excel(RUTA_EXCEL, sheet = 1)
+  FUENTE <- basename(RUTA_EXCEL)
+}
+
+# Google Sheets puede devolver columnas-lista si hay tipos mezclados: se aplanan
+aplanar <- function(x) {
+  if (!is.list(x)) return(x)
+  vapply(x, function(v) if (length(v) == 0 || all(is.na(v))) NA_character_ else as.character(v[[1]]),
+         character(1))
+}
+crudo <- as.data.frame(lapply(crudo, aplanar), check.names = FALSE, stringsAsFactors = FALSE)
+
+# =====================================================================
+# 3. LIMPIEZA
+# =====================================================================
+buscar_col <- function(df, patron) {
+  i <- grep(patron, names(df), ignore.case = TRUE)
+  if (length(i) == 0) stop("No se encontró una columna que calce con: ", patron)
+  names(df)[i[1]]
+}
+col_fecha  <- buscar_col(crudo, "marca temporal|timestamp")
+col_acomp  <- buscar_col(crudo, "cu[aá]ntas personas")
+col_motivo <- buscar_col(crudo, "motivo")
+col_medio  <- buscar_col(crudo, "medio")
+
+# Marca temporal: normalmente viene como fecha-hora; si viene como texto se parsea
+fh <- crudo[[col_fecha]]
+if (!inherits(fh, "POSIXct")) {
+  fh <- parse_date_time(as.character(fh),
+                        orders = c("dmy HMS", "dmy HM", "ymd HMS", "ymd HM", "dmy", "ymd"), tz = "UTC")
+} else {
+  fh <- force_tz(fh, "UTC")   # se conserva la hora "de reloj" tal como aparece en la hoja
+}
+
+acomp_raw <- suppressWarnings(as.numeric(crudo[[col_acomp]]))
+
+datos <- tibble::tibble(
+  id           = seq_len(nrow(crudo)),
+  fecha_hora   = fh,
+  acompanantes = acomp_raw,
+  motivo_txt   = as.character(crudo[[col_motivo]]),
+  medio_txt    = as.character(crudo[[col_medio]])
+) |>
+  filter(!is.na(fecha_hora))
+
+n_sin_fecha <- nrow(crudo) - nrow(datos)
+n_acomp_na  <- sum(is.na(datos$acompanantes))
+
+datos <- datos |>
+  mutate(
+    acompanantes = pmax(coalesce(acompanantes, 0), 0),
+    personas     = acompanantes + 1,                      # quien inscribe + acompañantes
+    fecha        = as_date(fecha_hora),
+    mes          = floor_date(fecha, "month"),
+    semana       = floor_date(fecha, "week", week_start = 1),
+    dia_semana   = wday(fecha, week_start = 1),
+    hora         = hour(fecha_hora)
+  )
+
+fecha_ini <- min(datos$fecha)
+fecha_fin <- max(datos$fecha)
+
+# =====================================================================
+# 4. SERIES AGREGADAS
+# =====================================================================
+
+# --- Diario (se completan con 0 los días sin registros) ---
+diario <- datos |>
+  group_by(fecha) |>
+  summarise(registros = n(), personas = sum(personas), .groups = "drop") |>
+  complete(fecha = seq(fecha_ini, fecha_fin, by = "day"),
+           fill = list(registros = 0L, personas = 0)) |>
+  arrange(fecha) |>
+  mutate(
+    mes        = floor_date(fecha, "month"),
+    semana     = floor_date(fecha, "week", week_start = 1),
+    dia_semana = wday(fecha, week_start = 1),
+    media_movil_7 = as.numeric(stats::filter(personas, rep(1 / 7, 7), sides = 1))
+  )
+
+# --- Mensual (con días observados, para comparar meses incompletos) ---
+mensual <- diario |>
+  group_by(mes) |>
+  summarise(dias_obs  = n(),
+            dias_con_visitas = sum(registros > 0),
+            registros = sum(registros),
+            personas  = sum(personas),
+            .groups = "drop") |>
+  mutate(
+    dias_mes          = as.integer(days_in_month(mes)),
+    parcial           = dias_obs < dias_mes,
+    personas_dia      = personas / dias_obs,
+    registros_dia     = registros / dias_obs,
+    tam_grupo         = personas / registros,
+    var_personas_dia  = personas_dia / lag(personas_dia) - 1,
+    var_registros_dia = registros_dia / lag(registros_dia) - 1,
+    etiqueta          = paste0(etq_mes(mes), ifelse(parcial, "*", "")),
+    etiqueta          = factor(etiqueta, levels = etiqueta)
+  )
+
+# --- Semanal (todas las semanas, lunes a domingo) ---
+semanal <- diario |>
+  group_by(semana) |>
+  summarise(dias_obs  = n(),
+            registros = sum(registros),
+            personas  = sum(personas),
+            .groups = "drop") |>
+  mutate(
+    completa     = dias_obs == 7,
+    personas_dia = personas / dias_obs,
+    etiqueta     = paste0(format(semana, "%d/%m"), "–", format(semana + 6, "%d/%m"),
+                          ifelse(completa, "", "*")),
+    etiqueta     = factor(etiqueta, levels = etiqueta)
+  )
+
+# =====================================================================
+# 5. INDICADORES DE TENDENCIA
+# =====================================================================
+sem_completas <- semanal |> filter(completa)
+k <- min(N_SEMANAS_COMPARAR, floor(nrow(sem_completas) / 2))
+
+if (k >= 1) {
+  ult  <- tail(sem_completas, k)
+  prev <- tail(head(sem_completas, nrow(sem_completas) - k), k)
+  comp_personas  <- mean(ult$personas)  / mean(prev$personas)  - 1
+  comp_registros <- mean(ult$registros) / mean(prev$registros) - 1
+  rango_ult  <- paste(format(min(ult$semana),  "%d/%m"), "al", format(max(ult$semana)  + 6, "%d/%m"))
+  rango_prev <- paste(format(min(prev$semana), "%d/%m"), "al", format(max(prev$semana) + 6, "%d/%m"))
+} else {
+  comp_personas <- comp_registros <- NA_real_
+  rango_ult <- rango_prev <- NA_character_
+}
+
+veredicto <- function(v) {
+  if (is.na(v)) return("sin datos suficientes para concluir")
+  if (v >  UMBRAL_CAMBIO) return("**aumentó**")
+  if (v < -UMBRAL_CAMBIO) return("**disminuyó**")
+  "**se mantuvo relativamente estable**"
+}
+
+# Pendiente lineal del flujo diario (personas/día que se ganan o pierden por semana)
+if (nrow(diario) >= 14) {
+  modelo <- lm(personas ~ as.numeric(fecha), data = diario)
+  pend_semana     <- unname(coef(modelo)[2]) * 7
+  pend_semana_rel <- pend_semana / mean(diario$personas)
+  p_valor         <- summary(modelo)$coefficients[2, 4]
+} else {
+  pend_semana <- pend_semana_rel <- p_valor <- NA_real_
+}
+
+# Último mes vs anterior (ritmo diario)
+ult_mes  <- tail(mensual, 1)
+prev_mes <- if (nrow(mensual) >= 2) mensual[nrow(mensual) - 1, ] else NULL
+
+# =====================================================================
+# 6. MOTIVOS (pregunta de selección múltiple) Y MEDIO (selección única)
+# =====================================================================
+
+# Las opciones contienen comas internas, así que NO se separa por coma:
+# se detecta cada opción conocida y lo que sobra se clasifica como "Otro".
+catalogo_motivos <- data.frame(
+  categoria = c("Turismo / conocer el lugar",
+                "Interés cultural o arquitectónico",
+                "Meditación / práctica espiritual",
+                "Descanso / naturaleza",
+                "Actividades o talleres de la comunidad"),
+  patron = c("Turismo o conocer el lugar",
+             "Inter[eé]s cultural o arquitect[oó]nico",
+             "Meditaci[oó]n o pr[aá]ctica espiritual",
+             "Descanso, tranquilidad",
+             "Participaci[oó]n en actividades"),
+  stringsAsFactors = FALSE
+)
+
+txt_mot <- coalesce(datos$motivo_txt, "")
+resto   <- txt_mot
+marcas  <- list()
+for (i in seq_len(nrow(catalogo_motivos))) {
+  p <- catalogo_motivos$patron[i]
+  marcas[[catalogo_motivos$categoria[i]]] <- str_detect(txt_mot, regex(p, ignore_case = TRUE))
+  resto <- str_remove_all(resto, regex(paste0(p, "[^(,]*(\\([^)]*\\))?"), ignore_case = TRUE))
+}
+resto <- str_squish(str_replace_all(resto, "[,;]+", " "))
+marcas[["Otro"]]          <- nchar(resto) > 0
+marcas[["Sin respuesta"]] <- txt_mot == ""
+
+motivos_otros_txt <- tibble::tibble(id = datos$id, fecha = datos$fecha, texto = resto) |>
+  filter(nchar(texto) > 0)
+
+motivos_largo <- as.data.frame(marcas, check.names = FALSE) |>
+  mutate(id = datos$id) |>
+  pivot_longer(-id, names_to = "motivo", values_to = "marca") |>
+  filter(marca) |>
+  select(-marca) |>
+  left_join(datos |> select(id, mes, personas), by = "id")
+
+n_motivos_por_registro <- motivos_largo |>
+  filter(motivo != "Sin respuesta") |>
+  count(id, name = "n_motivos")
+
+orden_motivos <- motivos_largo |> count(motivo, sort = TRUE) |> pull(motivo)
+orden_motivos <- c(setdiff(orden_motivos, c("Otro", "Sin respuesta")),
+                   intersect(c("Otro", "Sin respuesta"), orden_motivos))
+
+# Medio: opciones fijas + texto libre agrupado por palabras clave (editable)
+clasificar_medio <- function(x) {
+  x0 <- str_to_lower(coalesce(x, ""))
+  case_when(
+    str_trim(x0) == "" ~ "Sin respuesta",
+    str_detect(x0, "redes sociales|social media|instagram|facebook|tiktok") ~ "Redes sociales",
+    str_detect(x0, "b[uú]squeda en la web|web search|google") ~ "Búsqueda web",
+    str_detect(x0, "sangha|budista") ~ "Sangha / comunidad budista",
+    str_detect(x0, "amigo|familia|pap[aá]|mam[aá]") ~ "Recomendación amigo/familiar",
+    str_detect(x0, "\\bmaps?\\b|mapa|ruteo|gps") ~ "Mapas / GPS",
+    str_detect(x0, "camino|casualidad|pasamos|pas[aá]bamos|sorpresa|encontramos|llegamos") ~ "De paso / casualidad",
+    str_detect(x0, "ya conoc|he venido|visita previa|antes") ~ "Visita anterior",
+    str_detect(x0, "lugare|vecin|mesera|restaur|hotel|monte grande|dato") ~ "Recomendación local",
+    TRUE ~ "Otro"
+  )
+}
+
+datos <- datos |> mutate(medio = clasificar_medio(medio_txt))
+orden_medios <- datos |> count(medio, sort = TRUE) |> pull(medio)
+orden_medios <- c(setdiff(orden_medios, c("Otro", "Sin respuesta")),
+                  intersect(c("Otro", "Sin respuesta"), orden_medios))
+
+# Tamaño de grupo
+datos <- datos |>
+  mutate(tramo_grupo = cut(personas,
+                           breaks = c(0, 1, 2, 4, 9, Inf),
+                           labels = c("1 (sola/o)", "2", "3–4", "5–9", "10 o más")))
+```
+
+::: {.callout-note appearance="simple"}
+**Fuente:** `r FUENTE` · **Período cubierto:** `r fmt_fecha(fecha_ini)` al `r fmt_fecha(fecha_fin)` (`r nrow(diario)` días) · **Actualizado:** `r format(Sys.time(), "%d/%m/%Y %H:%M", tz = "America/Santiago")`
+:::
+
+# Resumen ejecutivo
+
+```{r}
+#| label: kpis
+tot_reg  <- nrow(datos)
+tot_pers <- sum(datos$personas)
+```
+
+| Indicador | Valor |
+|---|---|
+| Registros en el formulario | **`r fmt_num(tot_reg)`** |
+| Personas que ingresaron (inscrito + acompañantes) | **`r fmt_num(tot_pers)`** |
+| Promedio de personas por registro | `r fmt_num(tot_pers / tot_reg, 2)` |
+| Promedio de personas por día | `r fmt_num(tot_pers / nrow(diario), 1)` |
+| Días sin ningún registro | `r sum(diario$registros == 0)` de `r nrow(diario)` |
+| Ritmo del último mes (`r etq_mes(ult_mes$mes)`) | `r fmt_num(ult_mes$personas_dia, 1)` personas/día (`r fmt_pct(ult_mes$var_personas_dia, 1)` vs mes anterior) |
+
+**¿Cómo va la demanda?**
+
+- Comparando las últimas `r k` semanas completas (`r rango_ult`) con las `r k` anteriores (`r rango_prev`), el número de **personas** `r veredicto(comp_personas)` (`r fmt_pct(comp_personas, 1)`), y los **registros** `r veredicto(comp_registros)` (`r fmt_pct(comp_registros, 1)`).
+- La tendencia lineal del flujo diario es de `r ifelse(is.na(pend_semana), "—", fmt_num(pend_semana, 2))` personas/día por cada semana transcurrida (`r fmt_pct(pend_semana_rel, 1)` del promedio diario por semana; p = `r ifelse(is.na(p_valor), "—", fmt_num(p_valor, 3))`). `r ifelse(!is.na(p_valor) & p_valor < 0.05, "La pendiente es estadísticamente distinta de cero.", "La pendiente no es estadísticamente distinta de cero: con los datos actuales no hay evidencia firme de una tendencia sostenida.")`
+- Motivo más frecuente: **`r orden_motivos[1]`**. Principal canal por el que conocieron la Estupa: **`r orden_medios[1]`**.
+
+::: {.callout-tip appearance="simple"}
+El umbral para hablar de aumento o disminución es ±`r UMBRAL_CAMBIO * 100` %. Los meses y semanas marcados con **\*** están incompletos (el formulario empezó a usarse a mitad de mes, o el período aún no termina); por eso las comparaciones se hacen sobre **promedios diarios** y no sobre totales.
+:::
+
+# Evolución mensual
+
+## Tabla mensual
+
+```{r}
+#| label: tabla-mensual
+mensual |>
+  transmute(
+    Mes                  = as.character(etiqueta),
+    `Días observados`    = dias_obs,
+    Registros            = registros,
+    Personas             = personas,
+    `Personas/día`       = fmt_num(personas_dia, 1),
+    `Var. personas/día`  = fmt_pct(var_personas_dia, 1),
+    `Registros/día`      = fmt_num(registros_dia, 1),
+    `Var. registros/día` = fmt_pct(var_registros_dia, 1),
+    `Personas/registro`  = fmt_num(tam_grupo, 2)
+  ) |>
+  kable(align = "lrrrrrrrr")
+```
+
+## Personas y registros por mes
+
+```{r}
+#| label: graf-mensual-totales
+mensual |>
+  select(etiqueta, Personas = personas, Registros = registros) |>
+  pivot_longer(-etiqueta, names_to = "serie", values_to = "valor") |>
+  mutate(serie = factor(serie, levels = c("Personas", "Registros"))) |>
+  ggplot(aes(etiqueta, valor, fill = serie)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  geom_text(aes(label = fmt_num(valor)), position = position_dodge(width = 0.75),
+            vjust = -0.4, size = 3.5) +
+  scale_fill_manual(values = c(Personas = COL_PERSONAS, Registros = COL_REGISTROS)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12)), labels = label_number(big.mark = ".")) +
+  labs(title = "Totales por mes", x = NULL, y = NULL,
+       caption = "* Mes incompleto: el total no es comparable directamente; ver gráfico siguiente.")
+```
+
+## Ritmo diario por mes (comparable entre meses)
+
+```{r}
+#| label: graf-mensual-ritmo
+mensual |>
+  select(etiqueta, Personas = personas_dia, Registros = registros_dia) |>
+  pivot_longer(-etiqueta, names_to = "serie", values_to = "valor") |>
+  mutate(serie = factor(serie, levels = c("Personas", "Registros"))) |>
+  ggplot(aes(etiqueta, valor, colour = serie, group = serie)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  geom_text(aes(label = fmt_num(valor, 1)), vjust = -1, size = 3.5, show.legend = FALSE) +
+  scale_colour_manual(values = c(Personas = COL_PERSONAS, Registros = COL_REGISTROS)) +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Promedio diario por mes", x = NULL, y = "Promedio por día",
+       caption = "Total del mes dividido por los días observados en ese mes.")
+```
+
+# Evolución semanal (últimos `r MESES_GRAFICO_SEMANAL` meses)
+
+```{r}
+#| label: graf-semanal
+corte_semanal <- floor_date(fecha_fin %m-% months(MESES_GRAFICO_SEMANAL), "week", week_start = 1)
+sem_graf <- semanal |> filter(semana >= corte_semanal)
+
+ggplot(sem_graf, aes(etiqueta)) +
+  geom_col(aes(y = personas, fill = "Personas", alpha = completa), width = 0.7) +
+  geom_line(aes(y = registros, colour = "Registros", group = 1), linewidth = 1) +
+  geom_point(aes(y = registros, colour = "Registros"), size = 2.5) +
+  geom_text(aes(y = personas, label = fmt_num(personas)), vjust = -0.4, size = 3.4) +
+  scale_fill_manual(values = c(Personas = COL_PERSONAS)) +
+  scale_colour_manual(values = c(Registros = COL_REGISTROS)) +
+  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.4), guide = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Personas (barras) y registros (línea) por semana",
+       x = "Semana (lunes a domingo)", y = NULL,
+       caption = "* Semana incompleta (barra más clara).") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+#| label: tabla-semanal
+sem_graf |>
+  transmute(Semana = as.character(etiqueta),
+            `Días observados` = dias_obs,
+            Registros = registros,
+            Personas = personas,
+            `Personas/día` = fmt_num(personas_dia, 1),
+            `Var. personas vs sem. anterior` = fmt_pct(personas / lag(personas) - 1, 1)) |>
+  kable(align = "lrrrrr")
+```
+
+# Evolución diaria y tendencia
+
+```{r}
+#| label: graf-diario
+ggplot(diario, aes(fecha)) +
+  geom_col(aes(y = personas), fill = COL_PERSONAS, alpha = 0.35, width = 0.85) +
+  geom_line(aes(y = media_movil_7, colour = "Media móvil 7 días"), linewidth = 1.1, na.rm = TRUE) +
+  geom_smooth(aes(y = personas, colour = "Tendencia lineal"), method = "lm", se = FALSE,
+              linetype = "dashed", linewidth = 0.8, formula = y ~ x) +
+  scale_colour_manual(values = c(`Media móvil 7 días` = COL_PERSONAS, `Tendencia lineal` = "grey30")) +
+  scale_x_date(date_breaks = "1 week", labels = function(d) format(d, "%d/%m")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(title = "Personas por día", x = NULL, y = "Personas",
+       caption = "Barras: personas por día. Los días sin registros aparecen en 0.") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# Patrones de visita
+
+## Día de la semana
+
+```{r}
+#| label: graf-dia-semana
+por_dia <- diario |>
+  group_by(dia_semana) |>
+  summarise(n_dias = n(), personas = sum(personas), registros = sum(registros),
+            dias_sin_registro = sum(registros == 0), .groups = "drop") |>
+  mutate(prom_personas = personas / n_dias,
+         dia = factor(dias_es[dia_semana], levels = dias_es))
+
+ggplot(por_dia, aes(dia, prom_personas)) +
+  geom_col(fill = COL_PERSONAS, width = 0.7) +
+  geom_text(aes(label = fmt_num(prom_personas, 1)), vjust = -0.4, size = 3.5) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Promedio de personas según día de la semana", x = NULL, y = "Personas por día",
+       caption = "Promedio = personas de ese día de la semana / cantidad de veces que ocurrió ese día en el período.")
+```
+
+```{r}
+#| label: tabla-dia-semana
+por_dia |>
+  transmute(Día = dia, `Días en el período` = n_dias, `Días sin registros` = dias_sin_registro,
+            Registros = registros, Personas = personas,
+            `Personas/día` = fmt_num(prom_personas, 1),
+            `% de las personas` = paste0(fmt_num(100 * personas / sum(personas), 1), " %")) |>
+  kable(align = "lrrrrrr")
+```
+
+## Hora de registro
+
+```{r}
+#| label: graf-hora
+datos |>
+  group_by(hora) |>
+  summarise(personas = sum(personas), .groups = "drop") |>
+  complete(hora = min(hora):max(hora), fill = list(personas = 0)) |>
+  ggplot(aes(factor(hora), personas)) +
+  geom_col(fill = COL_PERSONAS, width = 0.7) +
+  geom_text(aes(label = fmt_num(personas)), vjust = -0.4, size = 3.3) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Personas según hora en que se registraron", x = "Hora del día", y = "Personas",
+       caption = "La hora de registro se usa como aproximación a la hora de llegada.")
+```
+
+# Tamaño de los grupos
+
+```{r}
+#| label: graf-grupos
+datos |>
+  count(tramo_grupo, name = "registros") |>
+  mutate(pct = registros / sum(registros)) |>
+  ggplot(aes(tramo_grupo, registros)) +
+  geom_col(fill = COL_REGISTROS, width = 0.7) +
+  geom_text(aes(label = paste0(registros, " (", fmt_num(100 * pct), " %)")), vjust = -0.4, size = 3.4) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Registros según tamaño del grupo", x = "Personas en el grupo (inscrito + acompañantes)",
+       y = "Registros")
+```
+
+```{r}
+#| label: tabla-grupos-mes
+datos |>
+  group_by(Mes = factor(etq_mes(mes), levels = unique(etq_mes(sort(unique(mes)))))) |>
+  summarise(Registros = n(),
+            `Promedio personas/grupo` = fmt_num(mean(personas), 2),
+            `Mediana` = median(personas),
+            `% visitas solas` = paste0(fmt_num(100 * mean(personas == 1), 1), " %"),
+            `Grupos de 10 o más` = sum(personas >= 10),
+            .groups = "drop") |>
+  kable(align = "lrrrrr")
+```
+
+```{r}
+#| label: grupos-grandes
+grandes <- datos |> filter(personas >= 10) |> arrange(fecha_hora)
+```
+
+`r if (nrow(grandes) > 0) paste0("Hubo **", nrow(grandes), "** grupos de 10 o más personas, que suman ", fmt_num(sum(grandes$personas)), " personas (", fmt_num(100 * sum(grandes$personas) / tot_pers, 1), " % del total). Estos grupos pueden mover bastante los totales de un día o una semana:") else "No hubo grupos de 10 o más personas en el período."`
+
+```{r}
+#| label: tabla-grupos-grandes
+if (nrow(grandes) > 0) {
+  grandes |>
+    transmute(Fecha = fmt_fecha(fecha), Día = dias_es[dia_semana], Personas = personas,
+              Motivo = str_trunc(coalesce(motivo_txt, ""), 70)) |>
+    kable()
+}
+```
+
+# Motivos de la visita
+
+La pregunta permite marcar **más de un motivo**, por lo que los porcentajes por registro suman más de 100 %.
+
+```{r}
+#| label: tabla-motivos
+motivos_largo |>
+  group_by(motivo) |>
+  summarise(Registros = n(), Personas = sum(personas), .groups = "drop") |>
+  mutate(`% de registros` = paste0(fmt_num(100 * Registros / tot_reg, 1), " %"),
+         `% de personas`  = paste0(fmt_num(100 * Personas / tot_pers, 1), " %"),
+         motivo = factor(motivo, levels = orden_motivos)) |>
+  arrange(motivo) |>
+  rename(Motivo = motivo) |>
+  kable(align = "lrrrr")
+```
+
+```{r}
+#| label: graf-motivos
+motivos_largo |>
+  filter(motivo != "Sin respuesta") |>
+  group_by(motivo) |>
+  summarise(personas = sum(personas), .groups = "drop") |>
+  mutate(pct = personas / tot_pers,
+         motivo = factor(motivo, levels = rev(orden_motivos))) |>
+  ggplot(aes(pct, motivo)) +
+  geom_col(fill = COL_PERSONAS, width = 0.7) +
+  geom_text(aes(label = paste0(fmt_num(100 * pct), " %")), hjust = -0.15, size = 3.5) +
+  scale_x_continuous(labels = label_percent(), expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "% de personas que vienen por cada motivo", x = NULL, y = NULL) +
+  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line())
+```
+
+## Motivos por mes
+
+```{r}
+#| label: graf-motivos-mes
+#| fig-height: 5.5
+reg_mes <- datos |> count(mes, name = "reg_mes")
+
+motivos_largo |>
+  filter(motivo != "Sin respuesta") |>
+  count(mes, motivo, name = "registros") |>
+  left_join(reg_mes, by = "mes") |>
+  mutate(pct = registros / reg_mes,
+         Mes = factor(etq_mes(mes), levels = unique(etq_mes(sort(unique(mes))))),
+         motivo = factor(motivo, levels = rev(orden_motivos))) |>
+  ggplot(aes(pct, motivo, fill = Mes)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = paste0(fmt_num(100 * pct), " %")),
+            position = position_dodge(width = 0.8), hjust = -0.15, size = 3) +
+  scale_fill_manual(values = rep(c("#9cc3f0", COL_PERSONAS, "#0f4f99", COL_REGISTROS,
+                                   "#00b894", "#6a4ce2"), length.out = 24)) +
+  scale_x_continuous(labels = label_percent(), expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "% de registros que mencionan cada motivo, por mes", x = NULL, y = NULL,
+       caption = "Permite ver si cambia la composición de la demanda en el tiempo.") +
+  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line())
+```
+
+```{r}
+#| label: n-motivos
+n_mot <- n_motivos_por_registro |> count(n_motivos, name = "registros")
+```
+
+El `r fmt_num(100 * sum(n_mot$registros[n_mot$n_motivos >= 2]) / tot_reg, 1)` % de los registros marcó **dos o más motivos**.
+
+```{r}
+#| label: motivos-otros
+if (nrow(motivos_otros_txt) > 0) {
+  motivos_otros_txt |>
+    transmute(Fecha = fmt_fecha(fecha), `Motivo escrito ("Otro")` = texto) |>
+    kable(caption = "Respuestas libres en motivos")
+}
+```
+
+# ¿Cómo conocieron la Estupa?
+
+```{r}
+#| label: tabla-medio
+datos |>
+  group_by(medio) |>
+  summarise(Registros = n(), Personas = sum(personas), .groups = "drop") |>
+  mutate(`% de registros` = paste0(fmt_num(100 * Registros / tot_reg, 1), " %"),
+         `% de personas`  = paste0(fmt_num(100 * Personas / tot_pers, 1), " %"),
+         medio = factor(medio, levels = orden_medios)) |>
+  arrange(medio) |>
+  rename(Medio = medio) |>
+  kable(align = "lrrrr")
+```
+
+```{r}
+#| label: graf-medio-mes
+#| fig-height: 5.5
+datos |>
+  filter(medio != "Sin respuesta") |>
+  count(mes, medio, wt = personas, name = "personas") |>
+  group_by(mes) |>
+  mutate(pct = personas / sum(personas)) |>
+  ungroup() |>
+  mutate(Mes = factor(etq_mes(mes), levels = unique(etq_mes(sort(unique(mes))))),
+         medio = factor(medio, levels = rev(orden_medios))) |>
+  ggplot(aes(pct, medio, fill = Mes)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = paste0(fmt_num(100 * pct), " %")),
+            position = position_dodge(width = 0.8), hjust = -0.15, size = 3) +
+  scale_fill_manual(values = rep(c("#9cc3f0", COL_PERSONAS, "#0f4f99", COL_REGISTROS,
+                                   "#00b894", "#6a4ce2"), length.out = 24)) +
+  scale_x_continuous(labels = label_percent(), expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Distribución de personas según cómo conocieron la Estupa, por mes",
+       x = NULL, y = NULL,
+       caption = "Las respuestas libres ('Otro') se agruparon por palabras clave; ver tabla al final de la sección.") +
+  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line())
+```
+
+```{r}
+#| label: medio-otros
+datos |>
+  filter(medio != "Sin respuesta",
+         !str_detect(coalesce(medio_txt, ""), "\\((Friend/Family|Social media|Web search|Sangha)")) |>
+  count(Agrupado_en = medio, Respuesta_original = str_squish(medio_txt), name = "Registros") |>
+  arrange(Agrupado_en, desc(Registros)) |>
+  rename(`Agrupado en` = Agrupado_en, `Respuesta original` = Respuesta_original) |>
+  kable(caption = "Respuestas libres y cómo se agruparon (editable en la función clasificar_medio)")
+```
+
+# Calidad de los datos y notas metodológicas
+
+- **Personas = acompañantes + 1.** Cada registro corresponde a quien llena el formulario más las personas que declara que lo acompañan.
+- Registros sin marca temporal descartados: **`r n_sin_fecha`**. Registros con número de acompañantes vacío o no numérico (se asumió 0): **`r n_acomp_na`**.
+- Registros sin motivo: **`r sum(marcas[["Sin respuesta"]])`**. Registros sin medio: **`r sum(datos$medio == "Sin respuesta")`**.
+- El formulario mide **personas registradas**, no necesariamente todas las que ingresaron. Una caída en registros puede deberse a menor demanda **o** a que se está pidiendo menos el formulario en la entrada; conviene tenerlo presente al interpretar las primeras semanas de uso.
+- Los meses y semanas incompletos se marcan con **\***; las comparaciones entre períodos usan **promedios diarios** o **semanas completas**.
+- La "tendencia lineal" es una recta ajustada sobre las personas por día; es descriptiva y sensible a grupos grandes puntuales.
+- El reporte se regenera automáticamente cada día a partir de las respuestas del formulario en Google Sheets.

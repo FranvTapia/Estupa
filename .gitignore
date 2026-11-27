@@ -1,0 +1,16 @@
+# Salidas de Quarto
+index.html
+index_files/
+_site/
+.quarto/
+
+# Datos y credenciales: NUNCA al repositorio
+*.xlsx
+*.csv
+*.json
+.Renviron
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
