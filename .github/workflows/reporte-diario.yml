@@ -27,7 +27,7 @@ jobs:
     env:
       TZ: America/Santiago
       GSHEET_ID: ${{ secrets.GSHEET_ID }}
-      GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/sa.json
+      GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
 
     steps:
       - name: Descargar el repositorio
