@@ -485,12 +485,6 @@ tot_pers <- sum(datos$personas)
 | Días abiertos sin ningún registro | `r sum(diario$abierto & diario$registros == 0)` de `r sum(diario$abierto)` |
 | Ritmo del último mes (`r etq_mes(ult_mes$mes)`) | `r fmt_num(ult_mes$personas_dia, 1)` personas/día (`r fmt_pct(ult_mes$var_personas_dia, 1)` vs mes anterior) |
 
-**¿Cómo va la demanda?**
-
-- Comparando las últimas `r k` semanas completas (`r rango_ult`) con las `r k` anteriores (`r rango_prev`), el número de **personas** `r veredicto(comp_personas)` (`r fmt_pct(comp_personas, 1)`), y los **registros** `r veredicto(comp_registros)` (`r fmt_pct(comp_registros, 1)`).
-- La tendencia lineal del flujo diario es de `r ifelse(is.na(pend_semana), "—", fmt_num(pend_semana, 2))` personas/día por cada semana transcurrida (`r fmt_pct(pend_semana_rel, 1)` del promedio diario por semana; p = `r ifelse(is.na(p_valor), "—", fmt_num(p_valor, 3))`). `r ifelse(!is.na(p_valor) & p_valor < 0.05, "La pendiente es estadísticamente distinta de cero.", "La pendiente no es estadísticamente distinta de cero: con los datos actuales no hay evidencia firme de una tendencia sostenida.")`
-- Motivo más frecuente: **`r orden_motivos[1]`**. Principal canal por el que conocieron la Estupa: **`r orden_medios[1]`**.
-
 ::: {.callout-tip appearance="simple"}
 El umbral para hablar de aumento o disminución es ±`r UMBRAL_CAMBIO * 100` %. Los meses y semanas marcados con **\*** están incompletos (el formulario empezó a usarse a mitad de mes, o el período aún no termina); por eso las comparaciones se hacen sobre **promedios diarios** y no sobre totales. Los promedios diarios cuentan solo los **días abiertos**: el `r TXT_CIERRE` la Estupa cierra y no se incluye en el denominador.
 :::
