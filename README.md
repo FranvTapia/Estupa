@@ -102,16 +102,3 @@ GOOGLE_APPLICATION_CREDENTIALS=C:/ruta/segura/lector-estupa.json
 
 (Alternativa: sin el `.json`, corre una vez `googlesheets4::gs4_auth()` en la
 consola de RStudio para autorizar con tu cuenta; luego el render reutiliza ese token.)
-
-## Plan B: si no se puede compartir la Sheet con la cuenta de servicio
-
-Si la cuenta de Google donde vive la Sheet bloquea compartir con correos
-externos, se puede usar la Sheet publicada como CSV:
-
-1. En la Sheet: **Archivo → Compartir → Publicar en la web** → pestaña de
-   respuestas → formato **CSV** → Publicar. Copia la URL.
-2. En GitHub crea el secreto `GSHEET_CSV_URL` con esa URL.
-3. En el workflow, reemplaza la línea `GSHEET_ID: ${{ secrets.GSHEET_ID }}` por
-   `GSHEET_CSV_URL: ${{ secrets.GSHEET_CSV_URL }}`.
-
-Ojo: con esta opción, cualquier persona que tenga esa URL puede ver los datos crudos.
