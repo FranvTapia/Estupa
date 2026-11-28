@@ -213,8 +213,7 @@ diario <- datos |>
     mes        = floor_date(fecha, "month"),
     semana     = floor_date(fecha, "week", week_start = 1),
     dia_semana = wday(fecha, week_start = 1),
-    abierto    = !dia_semana %in% DIAS_CIERRE,
-    media_movil_7 = as.numeric(stats::filter(personas, rep(1 / 7, 7), sides = 1))
+    abierto    = !dia_semana %in% DIAS_CIERRE
   )
 
 # Días de cierre como texto (para notas del reporte)
@@ -567,23 +566,6 @@ sem_graf |>
             `Personas/día` = fmt_num(personas_dia, 1),
             `Var. personas vs sem. anterior` = fmt_pct(personas / lag(personas) - 1, 1)) |>
   kable(align = "lrrrrr")
-```
-
-# Evolución diaria y tendencia
-
-```{r}
-#| label: graf-diario
-ggplot(diario, aes(fecha)) +
-  geom_col(aes(y = personas), fill = COL_PERSONAS, alpha = 0.35, width = 0.85) +
-  geom_line(aes(y = media_movil_7, colour = "Media móvil 7 días"), linewidth = 1.1, na.rm = TRUE) +
-  geom_smooth(aes(y = personas, colour = "Tendencia lineal"), method = "lm", se = FALSE,
-              linetype = "dashed", linewidth = 0.8, formula = y ~ x) +
-  scale_colour_manual(values = c(`Media móvil 7 días` = COL_PERSONAS, `Tendencia lineal` = "grey30")) +
-  scale_x_date(date_breaks = "1 week", labels = function(d) format(d, "%d/%m")) +
-  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
-  labs(title = "Personas por día", x = NULL, y = "Personas",
-       caption = "Barras: personas por día. Los días sin registros aparecen en 0.") +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1))
 ```
 
 # Patrones de visita
