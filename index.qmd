@@ -65,6 +65,13 @@ N_SEMANAS_COMPARAR <- 4
 # Meses que se muestran en el gráfico semanal
 MESES_GRAFICO_SEMANAL <- 2
 
+# Días de la semana en que la Estupa está cerrada (1 = lunes ... 7 = domingo).
+# Esos días no cuentan como días de apertura en ningún promedio diario.
+DIAS_CIERRE <- c(3)   # miércoles
+
+# Meses que se muestran en los heatmaps de composición (motivos y medio por mes)
+MESES_COMPOSICION <- 12
+
 # Colores
 COL_PERSONAS  <- "#257de0"
 COL_REGISTROS <- "#f47230"
@@ -206,13 +213,20 @@ diario <- datos |>
     mes        = floor_date(fecha, "month"),
     semana     = floor_date(fecha, "week", week_start = 1),
     dia_semana = wday(fecha, week_start = 1),
+    abierto    = !dia_semana %in% DIAS_CIERRE,
     media_movil_7 = as.numeric(stats::filter(personas, rep(1 / 7, 7), sides = 1))
   )
 
-# --- Mensual (con días observados, para comparar meses incompletos) ---
+# Días de cierre como texto (para notas del reporte)
+TXT_CIERRE <- paste(str_to_lower(dias_es[DIAS_CIERRE]), collapse = " y ")
+
+# --- Mensual (con días abiertos, para comparar meses incompletos) ---
+# dias_obs = días calendario observados (define si el mes está incompleto);
+# dias_abiertos = días observados sin contar los de cierre (denominador de los promedios).
 mensual <- diario |>
   group_by(mes) |>
   summarise(dias_obs  = n(),
+            dias_abiertos = sum(abierto),
             dias_con_visitas = sum(registros > 0),
             registros = sum(registros),
             personas  = sum(personas),
@@ -220,8 +234,8 @@ mensual <- diario |>
   mutate(
     dias_mes          = as.integer(days_in_month(mes)),
     parcial           = dias_obs < dias_mes,
-    personas_dia      = personas / dias_obs,
-    registros_dia     = registros / dias_obs,
+    personas_dia      = personas / dias_abiertos,
+    registros_dia     = registros / dias_abiertos,
     tam_grupo         = personas / registros,
     var_personas_dia  = personas_dia / lag(personas_dia) - 1,
     var_registros_dia = registros_dia / lag(registros_dia) - 1,
@@ -233,12 +247,13 @@ mensual <- diario |>
 semanal <- diario |>
   group_by(semana) |>
   summarise(dias_obs  = n(),
+            dias_abiertos = sum(abierto),
             registros = sum(registros),
             personas  = sum(personas),
             .groups = "drop") |>
   mutate(
     completa     = dias_obs == 7,
-    personas_dia = personas / dias_obs,
+    personas_dia = personas / dias_abiertos,
     etiqueta     = paste0(format(semana, "%d/%m"), "–", format(semana + 6, "%d/%m"),
                           ifelse(completa, "", "*")),
     etiqueta     = factor(etiqueta, levels = etiqueta)
@@ -315,9 +330,6 @@ resto <- str_squish(str_replace_all(resto, "[,;]+", " "))
 marcas[["Otro"]]          <- nchar(resto) > 0
 marcas[["Sin respuesta"]] <- txt_mot == ""
 
-motivos_otros_txt <- tibble::tibble(id = datos$id, fecha = datos$fecha, texto = resto) |>
-  filter(nchar(texto) > 0)
-
 motivos_largo <- as.data.frame(marcas, check.names = FALSE) |>
   mutate(id = datos$id) |>
   pivot_longer(-id, names_to = "motivo", values_to = "marca") |>
@@ -360,6 +372,97 @@ datos <- datos |>
   mutate(tramo_grupo = cut(personas,
                            breaks = c(0, 1, 2, 4, 9, Inf),
                            labels = c("1 (sola/o)", "2", "3–4", "5–9", "10 o más")))
+
+# =====================================================================
+# 7. COMPOSICIÓN POR MES (heatmaps de motivos y medio)
+# =====================================================================
+etq_mes_corta <- function(d) paste(meses_es[month(d)], format(d, "%y"))   # "Oct 26"
+
+# Grilla mes × categoría con el % del mes. `conteo` trae columnas mes, categoria, n;
+# `denominador` es la columna de `mensual` usada como base ("registros" o "personas").
+composicion_mes <- function(conteo, categorias, denominador) {
+  mensual |>
+    filter(mes > max(mes) %m-% months(MESES_COMPOSICION)) |>
+    select(mes, parcial, den = all_of(denominador)) |>
+    tidyr::expand_grid(categoria = categorias) |>
+    left_join(conteo, by = c("mes", "categoria")) |>
+    mutate(n       = coalesce(n, 0),
+           pct     = ifelse(den > 0, n / den, NA_real_),   # mes sin registros = sin dato
+           mes_lab = paste0(etq_mes_corta(mes), ifelse(parcial, "*", "")),
+           mes_lab = factor(mes_lab, levels = unique(mes_lab[order(mes)])),
+           categoria = factor(categoria, levels = rev(categorias)))
+}
+
+# Escala secuencial de un solo tono (base COL_PERSONAS)
+PALETA_HEATMAP <- c("#eef4fc", "#9cc3f0", COL_PERSONAS, "#0b3a73")
+
+graf_heatmap <- function(df, titulo, subtitulo, caption) {
+  lim <- suppressWarnings(max(df$pct, na.rm = TRUE))
+  if (!is.finite(lim) || lim <= 0) lim <- 1
+  pal <- scales::gradient_n_pal(PALETA_HEATMAP)
+  # Luminancia relativa del relleno para elegir texto blanco o gris oscuro
+  lum <- function(hex) {
+    rgb <- grDevices::col2rgb(hex) / 255
+    rgb <- ifelse(rgb <= 0.03928, rgb / 12.92, ((rgb + 0.055) / 1.055)^2.4)
+    0.2126 * rgb[1, ] + 0.7152 * rgb[2, ] + 0.0722 * rgb[3, ]
+  }
+  df <- df |>
+    mutate(etq = ifelse(is.na(pct), "—", paste0(fmt_num(100 * pct), " %")),
+           col_txt = ifelse(!is.na(pct) & lum(pal(pmin(coalesce(pct, 0) / lim, 1))) < 0.245,
+                            "white", "grey20"))
+  ggplot(df, aes(mes_lab, categoria, fill = pct)) +
+    geom_tile(colour = "white", linewidth = 0.8) +
+    geom_text(aes(label = etq, colour = col_txt), size = 3.3) +
+    scale_fill_gradientn(colours = PALETA_HEATMAP, limits = c(0, lim),
+                         na.value = "grey93", guide = "none") +
+    scale_colour_identity() +
+    scale_x_discrete(expand = c(0, 0)) +
+    scale_y_discrete(expand = c(0, 0)) +
+    labs(title = titulo, subtitle = subtitulo, x = NULL, y = NULL,
+         caption = str_wrap(caption, 110)) +
+    theme(panel.grid = element_blank(),
+          plot.caption.position = "plot",
+          axis.text.y = element_text(size = 11),
+          axis.text.x = element_text(size = 10))
+}
+
+# Alto de figura según número de categorías (pulgadas)
+alto_heatmap <- function(n_cat) max(3, 1.6 + 0.5 * n_cat)
+
+subtitulo_comp <- function() {
+  n <- min(MESES_COMPOSICION, nrow(mensual))
+  paste0(if (n < MESES_COMPOSICION) paste0("Todos los meses disponibles (", n, ")")
+         else paste("Últimos", MESES_COMPOSICION, "meses"),
+         " · * mes incompleto · gris = sin datos")
+}
+
+# Frase con la categoría que más subió y la que más bajó (puntos porcentuales)
+# entre el último mes completo y el mes anterior.
+texto_variacion <- function(df) {
+  completos <- sort(unique(df$mes[!df$parcial]))
+  if (length(completos) == 0) return("Aún no hay un mes completo para comparar.")
+  m1 <- max(completos)
+  m0 <- m1 %m-% months(1)
+  if (!m0 %in% df$mes) return(paste0("No hay un mes anterior a ", etq_mes(m1),
+                                     " dentro del período para comparar."))
+  d <- df |>
+    filter(categoria != "Sin respuesta") |>
+    group_by(categoria) |>
+    summarise(p0 = pct[mes == m0], p1 = pct[mes == m1], .groups = "drop") |>
+    mutate(dif = p1 - p0) |>
+    filter(!is.na(dif))
+  if (nrow(d) == 0) return("No hay datos suficientes para comparar los dos últimos meses.")
+  fmt_pp <- function(x) paste0(ifelse(x > 0, "+", ifelse(x < 0, "−", "")),
+                               fmt_num(abs(100 * x), 1), " pp")
+  sube <- d |> slice_max(dif, n = 1, with_ties = FALSE)
+  baja <- d |> slice_min(dif, n = 1, with_ties = FALSE)
+  etq0 <- paste0(etq_mes(m0), ifelse(df$parcial[match(m0, df$mes)], "*", ""))
+  txt_sube <- if (sube$dif > 0) paste0("lo que más subió fue **", sube$categoria, "** (", fmt_pp(sube$dif), ")")
+              else "ninguna categoría subió"
+  txt_baja <- if (baja$dif < 0) paste0("lo que más bajó fue **", baja$categoria, "** (", fmt_pp(baja$dif), ")")
+              else "ninguna bajó"
+  paste0("Entre ", etq0, " y ", etq_mes(m1), " (último mes completo), ", txt_sube, " y ", txt_baja, ".")
+}
 ```
 
 ::: {.callout-note appearance="simple"}
@@ -379,8 +482,8 @@ tot_pers <- sum(datos$personas)
 | Registros en el formulario | **`r fmt_num(tot_reg)`** |
 | Personas que ingresaron (inscrito + acompañantes) | **`r fmt_num(tot_pers)`** |
 | Promedio de personas por registro | `r fmt_num(tot_pers / tot_reg, 2)` |
-| Promedio de personas por día | `r fmt_num(tot_pers / nrow(diario), 1)` |
-| Días sin ningún registro | `r sum(diario$registros == 0)` de `r nrow(diario)` |
+| Promedio de personas por día abierto | `r fmt_num(tot_pers / sum(diario$abierto), 1)` |
+| Días abiertos sin ningún registro | `r sum(diario$abierto & diario$registros == 0)` de `r sum(diario$abierto)` |
 | Ritmo del último mes (`r etq_mes(ult_mes$mes)`) | `r fmt_num(ult_mes$personas_dia, 1)` personas/día (`r fmt_pct(ult_mes$var_personas_dia, 1)` vs mes anterior) |
 
 **¿Cómo va la demanda?**
@@ -390,7 +493,7 @@ tot_pers <- sum(datos$personas)
 - Motivo más frecuente: **`r orden_motivos[1]`**. Principal canal por el que conocieron la Estupa: **`r orden_medios[1]`**.
 
 ::: {.callout-tip appearance="simple"}
-El umbral para hablar de aumento o disminución es ±`r UMBRAL_CAMBIO * 100` %. Los meses y semanas marcados con **\*** están incompletos (el formulario empezó a usarse a mitad de mes, o el período aún no termina); por eso las comparaciones se hacen sobre **promedios diarios** y no sobre totales.
+El umbral para hablar de aumento o disminución es ±`r UMBRAL_CAMBIO * 100` %. Los meses y semanas marcados con **\*** están incompletos (el formulario empezó a usarse a mitad de mes, o el período aún no termina); por eso las comparaciones se hacen sobre **promedios diarios** y no sobre totales. Los promedios diarios cuentan solo los **días abiertos**: el `r TXT_CIERRE` la Estupa cierra y no se incluye en el denominador.
 :::
 
 # Evolución mensual
@@ -402,7 +505,7 @@ El umbral para hablar de aumento o disminución es ±`r UMBRAL_CAMBIO * 100` %. 
 mensual |>
   transmute(
     Mes                  = as.character(etiqueta),
-    `Días observados`    = dias_obs,
+    `Días abiertos`      = dias_abiertos,
     Registros            = registros,
     Personas             = personas,
     `Personas/día`       = fmt_num(personas_dia, 1),
@@ -429,25 +532,7 @@ mensual |>
   scale_fill_manual(values = c(Personas = COL_PERSONAS, Registros = COL_REGISTROS)) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.12)), labels = label_number(big.mark = ".")) +
   labs(title = "Totales por mes", x = NULL, y = NULL,
-       caption = "* Mes incompleto: el total no es comparable directamente; ver gráfico siguiente.")
-```
-
-## Ritmo diario por mes (comparable entre meses)
-
-```{r}
-#| label: graf-mensual-ritmo
-mensual |>
-  select(etiqueta, Personas = personas_dia, Registros = registros_dia) |>
-  pivot_longer(-etiqueta, names_to = "serie", values_to = "valor") |>
-  mutate(serie = factor(serie, levels = c("Personas", "Registros"))) |>
-  ggplot(aes(etiqueta, valor, colour = serie, group = serie)) +
-  geom_line(linewidth = 1) +
-  geom_point(size = 3) +
-  geom_text(aes(label = fmt_num(valor, 1)), vjust = -1, size = 3.5, show.legend = FALSE) +
-  scale_colour_manual(values = c(Personas = COL_PERSONAS, Registros = COL_REGISTROS)) +
-  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.15))) +
-  labs(title = "Promedio diario por mes", x = NULL, y = "Promedio por día",
-       caption = "Total del mes dividido por los días observados en ese mes.")
+       caption = "* Mes incompleto: el total no es comparable directamente; para comparar meses usa las columnas Personas/día y Registros/día de la tabla mensual.")
 ```
 
 # Evolución semanal (últimos `r MESES_GRAFICO_SEMANAL` meses)
@@ -476,7 +561,7 @@ ggplot(sem_graf, aes(etiqueta)) +
 #| label: tabla-semanal
 sem_graf |>
   transmute(Semana = as.character(etiqueta),
-            `Días observados` = dias_obs,
+            `Días abiertos` = dias_abiertos,
             Registros = registros,
             Personas = personas,
             `Personas/día` = fmt_num(personas_dia, 1),
@@ -630,27 +715,19 @@ motivos_largo |>
 
 ```{r}
 #| label: graf-motivos-mes
-#| fig-height: 5.5
-reg_mes <- datos |> count(mes, name = "reg_mes")
+#| fig-height: !expr alto_heatmap(length(orden_motivos))
+comp_motivos <- motivos_largo |>
+  count(mes, categoria = motivo) |>
+  composicion_mes(orden_motivos, "registros")
 
-motivos_largo |>
-  filter(motivo != "Sin respuesta") |>
-  count(mes, motivo, name = "registros") |>
-  left_join(reg_mes, by = "mes") |>
-  mutate(pct = registros / reg_mes,
-         Mes = factor(etq_mes(mes), levels = unique(etq_mes(sort(unique(mes))))),
-         motivo = factor(motivo, levels = rev(orden_motivos))) |>
-  ggplot(aes(pct, motivo, fill = Mes)) +
-  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
-  geom_text(aes(label = paste0(fmt_num(100 * pct), " %")),
-            position = position_dodge(width = 0.8), hjust = -0.15, size = 3) +
-  scale_fill_manual(values = rep(c("#9cc3f0", COL_PERSONAS, "#0f4f99", COL_REGISTROS,
-                                   "#00b894", "#6a4ce2"), length.out = 24)) +
-  scale_x_continuous(labels = label_percent(), expand = expansion(mult = c(0, 0.15))) +
-  labs(title = "% de registros que mencionan cada motivo, por mes", x = NULL, y = NULL,
-       caption = "Permite ver si cambia la composición de la demanda en el tiempo.") +
-  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line())
+graf_heatmap(comp_motivos,
+             titulo    = "% de registros del mes que mencionan cada motivo",
+             subtitulo = subtitulo_comp(),
+             caption   = paste("Selección múltiple: cada columna no suma 100 %.",
+                               "Permite ver si cambia la composición de la demanda en el tiempo."))
 ```
+
+`r texto_variacion(comp_motivos)`
 
 ```{r}
 #| label: n-motivos
@@ -659,14 +736,6 @@ n_mot <- n_motivos_por_registro |> count(n_motivos, name = "registros")
 
 El `r fmt_num(100 * sum(n_mot$registros[n_mot$n_motivos >= 2]) / tot_reg, 1)` % de los registros marcó **dos o más motivos**.
 
-```{r}
-#| label: motivos-otros
-if (nrow(motivos_otros_txt) > 0) {
-  motivos_otros_txt |>
-    transmute(Fecha = fmt_fecha(fecha), `Motivo escrito ("Otro")` = texto) |>
-    kable(caption = "Respuestas libres en motivos")
-}
-```
 
 # ¿Cómo conocieron la Estupa?
 
@@ -683,40 +752,24 @@ datos |>
   kable(align = "lrrrr")
 ```
 
-```{r}
-#| label: graf-medio-mes
-#| fig-height: 5.5
-datos |>
-  filter(medio != "Sin respuesta") |>
-  count(mes, medio, wt = personas, name = "personas") |>
-  group_by(mes) |>
-  mutate(pct = personas / sum(personas)) |>
-  ungroup() |>
-  mutate(Mes = factor(etq_mes(mes), levels = unique(etq_mes(sort(unique(mes))))),
-         medio = factor(medio, levels = rev(orden_medios))) |>
-  ggplot(aes(pct, medio, fill = Mes)) +
-  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
-  geom_text(aes(label = paste0(fmt_num(100 * pct), " %")),
-            position = position_dodge(width = 0.8), hjust = -0.15, size = 3) +
-  scale_fill_manual(values = rep(c("#9cc3f0", COL_PERSONAS, "#0f4f99", COL_REGISTROS,
-                                   "#00b894", "#6a4ce2"), length.out = 24)) +
-  scale_x_continuous(labels = label_percent(), expand = expansion(mult = c(0, 0.15))) +
-  labs(title = "Distribución de personas según cómo conocieron la Estupa, por mes",
-       x = NULL, y = NULL,
-       caption = "Las respuestas libres ('Otro') se agruparon por palabras clave; ver tabla al final de la sección.") +
-  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line())
-```
+## Medio por mes
 
 ```{r}
-#| label: medio-otros
-datos |>
-  filter(medio != "Sin respuesta",
-         !str_detect(coalesce(medio_txt, ""), "\\((Friend/Family|Social media|Web search|Sangha)")) |>
-  count(Agrupado_en = medio, Respuesta_original = str_squish(medio_txt), name = "Registros") |>
-  arrange(Agrupado_en, desc(Registros)) |>
-  rename(`Agrupado en` = Agrupado_en, `Respuesta original` = Respuesta_original) |>
-  kable(caption = "Respuestas libres y cómo se agruparon (editable en la función clasificar_medio)")
+#| label: graf-medio-mes
+#| fig-height: !expr alto_heatmap(length(orden_medios))
+comp_medios <- datos |>
+  count(mes, categoria = medio, wt = personas) |>
+  composicion_mes(orden_medios, "personas")
+
+graf_heatmap(comp_medios,
+             titulo    = "% de personas del mes según cómo conocieron la Estupa",
+             subtitulo = subtitulo_comp(),
+             caption   = paste("Cada columna suma 100 % de las personas del mes.",
+                               "Las respuestas libres se agruparon por palabras clave (función clasificar_medio)."))
 ```
+
+`r texto_variacion(comp_medios)`
+
 
 # Calidad de los datos y notas metodológicas
 
@@ -725,5 +778,6 @@ datos |>
 - Registros sin motivo: **`r sum(marcas[["Sin respuesta"]])`**. Registros sin medio: **`r sum(datos$medio == "Sin respuesta")`**.
 - El formulario mide **personas registradas**, no necesariamente todas las que ingresaron. Una caída en registros puede deberse a menor demanda **o** a que se está pidiendo menos el formulario en la entrada; conviene tenerlo presente al interpretar las primeras semanas de uso.
 - Los meses y semanas incompletos se marcan con **\***; las comparaciones entre períodos usan **promedios diarios** o **semanas completas**.
+- Los promedios diarios generales (resumen ejecutivo y columnas Personas/día y Registros/día de las tablas mensual y semanal) se calculan sobre **días abiertos**: el `r TXT_CIERRE` la Estupa cierra y no cuenta como día. Los gráficos muestran todos los días, incluido el `r TXT_CIERRE`. Registros hechos en día de cierre: **`r sum(datos$dia_semana %in% DIAS_CIERRE)`** (se suman a los totales, pero no agregan días al denominador).
 - La "tendencia lineal" es una recta ajustada sobre las personas por día; es descriptiva y sensible a grupos grandes puntuales.
 - El reporte se regenera automáticamente cada día a partir de las respuestas del formulario en Google Sheets.
