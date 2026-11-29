@@ -283,16 +283,6 @@ veredicto <- function(v) {
   "**se mantuvo relativamente estable**"
 }
 
-# Pendiente lineal del flujo diario (personas/día que se ganan o pierden por semana)
-if (nrow(diario) >= 14) {
-  modelo <- lm(personas ~ as.numeric(fecha), data = diario)
-  pend_semana     <- unname(coef(modelo)[2]) * 7
-  pend_semana_rel <- pend_semana / mean(diario$personas)
-  p_valor         <- summary(modelo)$coefficients[2, 4]
-} else {
-  pend_semana <- pend_semana_rel <- p_valor <- NA_real_
-}
-
 # Último mes vs anterior (ritmo diario)
 ult_mes  <- tail(mensual, 1)
 prev_mes <- if (nrow(mensual) >= 2) mensual[nrow(mensual) - 1, ] else NULL
@@ -485,9 +475,41 @@ tot_pers <- sum(datos$personas)
 | Días abiertos sin ningún registro | `r sum(diario$abierto & diario$registros == 0)` de `r sum(diario$abierto)` |
 | Ritmo del último mes (`r etq_mes(ult_mes$mes)`) | `r fmt_num(ult_mes$personas_dia, 1)` personas/día (`r fmt_pct(ult_mes$var_personas_dia, 1)` vs mes anterior) |
 
+**¿Cómo va la demanda?**
+
+- Comparando las últimas `r k` semanas completas (`r rango_ult`) con las `r k` anteriores (`r rango_prev`), el número de **personas** `r veredicto(comp_personas)` (`r fmt_pct(comp_personas, 1)`), y los **registros** `r veredicto(comp_registros)` (`r fmt_pct(comp_registros, 1)`).
+- Motivo más frecuente: **`r orden_motivos[1]`**. Principal canal por el que conocieron la Estupa: **`r orden_medios[1]`**.
+
+
 ::: {.callout-tip appearance="simple"}
 El umbral para hablar de aumento o disminución es ±`r UMBRAL_CAMBIO * 100` %. Los meses y semanas marcados con **\*** están incompletos (el formulario empezó a usarse a mitad de mes, o el período aún no termina); por eso las comparaciones se hacen sobre **promedios diarios** y no sobre totales. Los promedios diarios cuentan solo los **días abiertos**: el `r TXT_CIERRE` la Estupa cierra y no se incluye en el denominador.
 :::
+
+## Últimos 7 días
+
+```{r}
+#| label: tabla-ultimos-7
+hora_pico <- datos |>
+  filter(fecha > fecha_fin - 7) |>
+  group_by(fecha, hora) |>
+  summarise(personas = sum(personas), .groups = "drop") |>
+  group_by(fecha) |>
+  slice_max(personas, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(fecha, hora)
+
+diario |>
+  filter(fecha > fecha_fin - 7) |>
+  left_join(hora_pico, by = "fecha") |>
+  arrange(desc(fecha)) |>
+  transmute(
+    Día = paste0(fmt_fecha(fecha), " (", dias_es[dia_semana], ")"),
+    `Número de personas` = ifelse(!abierto & registros == 0, "Cerrado", fmt_num(personas)),
+    `Hora con mayor flujo` = ifelse(is.na(hora), "—",
+                                    sprintf("%02d:00 a %02d:00", hora, hora + 1))
+  ) |>
+  kable(align = "lrr")
+```
 
 # Evolución mensual
 
@@ -755,5 +777,4 @@ graf_heatmap(comp_medios,
 - El formulario mide **personas registradas**, no necesariamente todas las que ingresaron. Una caída en registros puede deberse a menor demanda **o** a que se está pidiendo menos el formulario en la entrada; conviene tenerlo presente al interpretar las primeras semanas de uso.
 - Los meses y semanas incompletos se marcan con **\***; las comparaciones entre períodos usan **promedios diarios** o **semanas completas**.
 - Los promedios diarios generales (resumen ejecutivo y columnas Personas/día y Registros/día de las tablas mensual y semanal) se calculan sobre **días abiertos**: el `r TXT_CIERRE` la Estupa cierra y no cuenta como día. Los gráficos muestran todos los días, incluido el `r TXT_CIERRE`. Registros hechos en día de cierre: **`r sum(datos$dia_semana %in% DIAS_CIERRE)`** (se suman a los totales, pero no agregan días al denominador).
-- La "tendencia lineal" es una recta ajustada sobre las personas por día; es descriptiva y sensible a grupos grandes puntuales.
 - El reporte se regenera automáticamente cada día a partir de las respuestas del formulario en Google Sheets.
