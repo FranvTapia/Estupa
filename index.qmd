@@ -242,6 +242,29 @@ mensual <- diario |>
     etiqueta          = factor(etiqueta, levels = etiqueta)
   )
 
+# Nota al pie para los meses con * (incompletos): desde/hasta qué día hay datos
+meses_largos <- c("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+                  "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+nota_meses_parciales <- function(meses = mensual$mes) {
+  p <- mensual |> filter(parcial, mes %in% meses)
+  if (nrow(p) == 0) return("")
+  txt <- vapply(seq_len(nrow(p)), function(i) {
+    m   <- p$mes[i]
+    ini <- max(m, fecha_ini)
+    fin <- min(ceiling_date(m, "month") - 1, fecha_fin)
+    nom <- meses_largos[month(m)]
+    rango <- if (ini > m && fin < ceiling_date(m, "month") - 1) {
+      paste0("datos del ", day(ini), " al ", day(fin), " de ", nom)
+    } else if (ini > m) {
+      paste0("datos desde el ", day(ini), " de ", nom)
+    } else {
+      paste0("datos hasta el ", day(fin), " de ", nom, " (mes en curso)")
+    }
+    paste0(etq_mes(m), ": ", rango)
+  }, character(1))
+  paste0("* ", paste(txt, collapse = " · "), ".")
+}
+
 # --- Semanal (todas las semanas, lunes a domingo) ---
 semanal <- diario |>
   group_by(semana) |>
@@ -408,7 +431,8 @@ graf_heatmap <- function(df, titulo, subtitulo, caption) {
     scale_x_discrete(expand = c(0, 0)) +
     scale_y_discrete(expand = c(0, 0)) +
     labs(title = titulo, subtitle = subtitulo, x = NULL, y = NULL,
-         caption = str_wrap(caption, 110)) +
+         caption = str_wrap(paste(caption,
+                                  nota_meses_parciales(unique(df$mes))), 110)) +
     theme(panel.grid = element_blank(),
           plot.caption.position = "plot",
           axis.text.y = element_text(size = 11),
@@ -422,7 +446,7 @@ subtitulo_comp <- function() {
   n <- min(MESES_COMPOSICION, nrow(mensual))
   paste0(if (n < MESES_COMPOSICION) paste0("Todos los meses disponibles (", n, ")")
          else paste("Últimos", MESES_COMPOSICION, "meses"),
-         " · * mes incompleto · gris = sin datos")
+         " · gris = sin datos")
 }
 
 # Frase con la categoría que más subió y la que más bajó (puntos porcentuales)
@@ -481,10 +505,6 @@ tot_pers <- sum(datos$personas)
 - Motivo más frecuente: **`r orden_motivos[1]`**. Principal canal por el que conocieron la Estupa: **`r orden_medios[1]`**.
 
 
-::: {.callout-tip appearance="simple"}
-El umbral para hablar de aumento o disminución es ±`r UMBRAL_CAMBIO * 100` %. Los meses y semanas marcados con **\*** están incompletos (el formulario empezó a usarse a mitad de mes, o el período aún no termina); por eso las comparaciones se hacen sobre **promedios diarios** y no sobre totales. Los promedios diarios cuentan solo los **días abiertos**: el `r TXT_CIERRE` la Estupa cierra y no se incluye en el denominador.
-:::
-
 ## Últimos 7 días
 
 ```{r}
@@ -532,6 +552,8 @@ mensual |>
   kable(align = "lrrrrrrrr")
 ```
 
+`r nota_meses_parciales()`
+
 ## Personas y registros por mes
 
 ```{r}
@@ -547,7 +569,7 @@ mensual |>
   scale_fill_manual(values = c(Personas = COL_PERSONAS, Registros = COL_REGISTROS)) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.12)), labels = label_number(big.mark = ".")) +
   labs(title = "Totales por mes", x = NULL, y = NULL,
-       caption = "* Mes incompleto: el total no es comparable directamente; para comparar meses usa las columnas Personas/día y Registros/día de la tabla mensual.")
+       caption = str_wrap(nota_meses_parciales(), 110))
 ```
 
 # Evolución semanal (últimos `r MESES_GRAFICO_SEMANAL` meses)

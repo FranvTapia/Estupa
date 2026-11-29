@@ -2,8 +2,14 @@ name: Reporte diario Estupa
 
 on:
   schedule:
-    # Todos los días a las 23:00 UTC = 20:00 en Chile (horario de verano) / 19:00 (invierno)
+    # Objetivo: todos los días a las 20:00 hora de Chile.
+    # GitHub usa UTC y Chile cambia de horario, así que se programan dos horas
+    # y el job "verificar-hora" deja pasar solo la que corresponde:
+    #   23:00 UTC = 20:00 en Chile con horario de verano (UTC-3)
+    #   00:00 UTC = 20:00 en Chile con horario de invierno (UTC-4)
+    # (GitHub puede retrasar las ejecuciones programadas algunos minutos.)
     - cron: "0 23 * * *"
+    - cron: "0 0 * * *"
   workflow_dispatch:        # permite ejecutarlo a mano desde la pestaña Actions
   push:
     branches: [main]        # y cada vez que modifiques el .qmd
@@ -18,7 +24,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verificar-hora:
+    runs-on: ubuntu-latest
+    outputs:
+      correr: ${{ steps.hora.outputs.correr }}
+    steps:
+      - id: hora
+        env:
+          EVENTO: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          correr=true
+          if [ "$EVENTO" = "schedule" ]; then
+            offset=$(TZ=America/Santiago date +%z)   # -0300 (verano) o -0400 (invierno)
+            if [ "$CRON" = "0 23 * * *" ] && [ "$offset" != "-0300" ]; then correr=false; fi
+            if [ "$CRON" = "0 0 * * *" ]  && [ "$offset" != "-0400" ]; then correr=false; fi
+          fi
+          echo "Evento: $EVENTO · cron: $CRON · offset Chile: $(TZ=America/Santiago date +%z) · correr: $correr"
+          echo "correr=$correr" >> "$GITHUB_OUTPUT"
+
   render-y-publicar:
+    needs: verificar-hora
+    if: needs.verificar-hora.outputs.correr == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
